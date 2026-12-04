@@ -4,7 +4,7 @@
  */
 
 import { StudentTutorHours, SessionRecord } from '../types/tutoring';
-import { GoogleSheetTabInfo } from './driveSheetsApi';
+import { GoogleSheetTabInfo, isRedSheetColor } from './driveSheetsApi';
 
 /**
  * Cleans string into numeric amount
@@ -35,45 +35,71 @@ export function extractTutorNameFromTitle(title: string): string {
  *                                    Total hours renew = 10
  *                                    Hours remaning = 0
  */
+function pickSummaryValue(
+  row: (string | number | boolean | null)[],
+  rows: (string | number | boolean | null)[][],
+  r: number,
+  c: number
+): string | number | boolean | null | undefined {
+  const rightCell = row[c + 1];
+  if (rightCell !== undefined && rightCell !== null && String(rightCell).trim() !== '') {
+    return rightCell;
+  }
+  const belowCell = rows[r + 1]?.[c];
+  if (belowCell !== undefined && belowCell !== null && String(belowCell).trim() !== '') {
+    return belowCell;
+  }
+  return undefined;
+}
+
 export function parseTutorSpreadsheet(
   spreadsheetId: string,
   spreadsheetTitle: string,
   tabs: GoogleSheetTabInfo[],
-  tabDataMap: Map<string, (string | number | boolean | null)[][]>
+  tabDataMap: Map<string, (string | number | boolean | null)[][]>,
+  redFormattedTabMap?: Map<string, boolean>
 ): StudentTutorHours[] {
   const tutorName = extractTutorNameFromTitle(spreadsheetTitle);
   const result: StudentTutorHours[] = [];
 
   for (const tab of tabs) {
     const tabTitle = tab.title.trim();
-    // Skip general template or instruction tabs
-    if (/^(template|master|summary|instructions|overview|sheet1$)/i.test(tabTitle)) {
+    // Skip general template or instruction tabs (keep Sheet1 if it is the only tab)
+    if (
+      /^(template|master|summary|instructions|overview)$/i.test(tabTitle) ||
+      (tabs.length > 1 && /^sheet1$/i.test(tabTitle))
+    ) {
       continue;
     }
 
-    const rows = tabDataMap.get(tabTitle) || [];
+    const rows = tabDataMap.get(tab.title) || tabDataMap.get(tabTitle) || [];
     if (!rows || rows.length === 0) continue;
 
     let renewalHours = 0;
     let completedHours = 0;
     let remainingHours = 0;
     let dateOfRenewal = '';
-    let isRedLined = false;
+    let isRedLined =
+      Boolean(redFormattedTabMap?.get(tab.title)) ||
+      Boolean(redFormattedTabMap?.get(tabTitle));
     const sessions: SessionRecord[] = [];
 
-    // Check if tab has a red tabColor set in Google Sheets (red line indicator)
-    if (tab.tabColor && (tab.tabColor.red || 0) > 0.6 && (tab.tabColor.green || 0) < 0.4) {
+    // Check if tab has a red tabColor or tabColorStyle set in Google Sheets (red line indicator)
+    if (
+      isRedSheetColor(tab.tabColor) ||
+      isRedSheetColor(tab.tabColorStyle?.rgbColor)
+    ) {
       isRedLined = true;
     }
 
     // Check if tab title has inactive or red-line markers (e.g. "Testing Student", "[Red]", "(Inactive)")
     if (
       /testing\s*student/i.test(tabTitle) ||
-      /inactive/i.test(tabTitle) ||
+      /\binactive\b/i.test(tabTitle) ||
       /red\s*line/i.test(tabTitle) ||
       /\[red\]/i.test(tabTitle) ||
-      /\(inactive\)/i.test(tabTitle) ||
-      /\(paused\)/i.test(tabTitle)
+      /\(paused\)/i.test(tabTitle) ||
+      /\bdiscontinued\b/i.test(tabTitle)
     ) {
       isRedLined = true;
     }
@@ -87,43 +113,57 @@ export function parseTutorSpreadsheet(
 
       for (let c = 0; c < row.length; c++) {
         const cell = String(row[c] || '').trim();
+        if (!cell) continue;
 
-        // Check for red line or inactive text marker in cells
+        // Check for explicit red line or inactive status markers (avoid false positives inside session feedback text)
+        const isOutsideFeedbackCols = r === 0 || c >= 7;
         if (
           /red\s*line/i.test(cell) ||
-          /inactive/i.test(cell) ||
           /testing\s*student/i.test(cell) ||
-          /status:\s*inactive/i.test(cell)
+          /status\s*[:=]\s*(inactive|paused|discontinued|red)/i.test(cell) ||
+          /^\s*(inactive|paused|discontinued|red\s*line|stopped)\s*$/i.test(cell) ||
+          (isOutsideFeedbackCols && /\binactive\b/i.test(cell))
         ) {
           isRedLined = true;
         }
 
         // Check for "Date of renewal"
         if (/date\s*of\s*renewal/i.test(cell)) {
-          // Look in next row or next column
-          const val = row[c + 1] ?? rows[r + 1]?.[c];
-          if (val) dateOfRenewal = String(val).trim();
+          const val = pickSummaryValue(row, rows, r, c);
+          if (val !== undefined) dateOfRenewal = String(val).trim();
         }
 
         // Check for "Total hours completed"
         if (/total\s*hours\s*completed/i.test(cell)) {
           foundSummaryBlock = true;
-          const val = row[c + 1] ?? rows[r + 1]?.[c];
-          completedHours = parseNumeric(val);
+          const val = pickSummaryValue(row, rows, r, c);
+          if (val !== undefined) {
+            completedHours = parseNumeric(val);
+          } else if (/=\s*[\d.]+/.test(cell)) {
+            completedHours = parseNumeric(cell.split('=').pop());
+          }
         }
 
-        // Check for "Total hours renew" or "Number Hours"
+        // Check for "Total hours renew" or "Renewal hours"
         if (/total\s*hours\s*renew/i.test(cell) || /renewal\s*hours/i.test(cell)) {
           foundSummaryBlock = true;
-          const val = row[c + 1] ?? rows[r + 1]?.[c];
-          renewalHours = parseNumeric(val);
+          const val = pickSummaryValue(row, rows, r, c);
+          if (val !== undefined) {
+            renewalHours = parseNumeric(val);
+          } else if (/=\s*[\d.]+/.test(cell)) {
+            renewalHours = parseNumeric(cell.split('=').pop());
+          }
         }
 
         // Check for "Hours remaning" or "Hours remaining"
-        if (/hours\s*reman/i.test(cell)) {
+        if (/hours\s*reman/i.test(cell) || /hours\s*remain/i.test(cell)) {
           foundSummaryBlock = true;
-          const val = row[c + 1] ?? rows[r + 1]?.[c];
-          remainingHours = parseNumeric(val);
+          const val = pickSummaryValue(row, rows, r, c);
+          if (val !== undefined) {
+            remainingHours = parseNumeric(val);
+          } else if (/=\s*[\d.]+/.test(cell)) {
+            remainingHours = parseNumeric(cell.split('=').pop());
+          }
         }
       }
     }

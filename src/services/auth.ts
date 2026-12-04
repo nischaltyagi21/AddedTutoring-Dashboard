@@ -22,13 +22,17 @@ export const SCOPES = [
   'https://www.googleapis.com/auth/spreadsheets.readonly',
 ];
 
-const provider = new GoogleAuthProvider();
-SCOPES.forEach((scope) => {
-  provider.addScope(scope);
-});
-provider.setCustomParameters({
-  prompt: 'select_account',
-});
+function createGoogleProvider(forceConsent = false): GoogleAuthProvider {
+  const provider = new GoogleAuthProvider();
+  SCOPES.forEach((scope) => {
+    provider.addScope(scope);
+  });
+  provider.setCustomParameters({
+    prompt: forceConsent ? 'consent select_account' : 'select_account',
+    include_granted_scopes: 'true',
+  });
+  return provider;
+}
 
 // Flag to indicate if we are in the middle of a sign-in flow.
 let isSigningIn = false;
@@ -45,13 +49,7 @@ export const initAuth = (
       if (cachedAccessToken) {
         if (onAuthSuccess) onAuthSuccess(user, cachedAccessToken);
       } else if (!isSigningIn) {
-        // If Firebase remembered user session across refresh, sign-in token might need re-acquisition on popup
-        // Or user can re-trigger Google Sign In to get fresh OAuth token
-        if (onAuthSuccess && cachedAccessToken) {
-          onAuthSuccess(user, cachedAccessToken);
-        } else {
-          if (onAuthFailure) onAuthFailure();
-        }
+        if (onAuthFailure) onAuthFailure();
       }
     } else {
       cachedAccessToken = null;
@@ -61,20 +59,50 @@ export const initAuth = (
 };
 
 // Must be called from a button click or user interaction
-export const googleSignIn = async (): Promise<{ user: User; accessToken: string } | null> => {
+export const googleSignIn = async (
+  forceConsent = false
+): Promise<{ user: User; accessToken: string } | null> => {
   try {
     isSigningIn = true;
+    const provider = createGoogleProvider(forceConsent);
     const result = await signInWithPopup(auth, provider);
     const credential = GoogleAuthProvider.credentialFromResult(result);
     if (!credential?.accessToken) {
-      throw new Error('Failed to obtain Google OAuth access token from sign-in');
+      throw new Error(
+        'Google sign-in completed, but no Drive/Sheets access token was returned. Please sign in again and allow permissions.'
+      );
     }
 
     cachedAccessToken = credential.accessToken;
     return { user: result.user, accessToken: cachedAccessToken };
   } catch (error: unknown) {
-    console.error('Google Sign in error:', error);
-    throw error;
+    const authCode =
+      typeof error === 'object' && error !== null && 'code' in error
+        ? String((error as { code?: unknown }).code)
+        : '';
+
+    if (
+      authCode === 'auth/popup-closed-by-user' ||
+      authCode === 'auth/cancelled-popup-request'
+    ) {
+      return null;
+    }
+
+    if (authCode === 'auth/popup-blocked') {
+      throw new Error(
+        'Sign-in popup was blocked by your browser. Please allow popups for this site and try again.'
+      );
+    }
+
+    if (authCode === 'auth/unauthorized-domain') {
+      throw new Error(
+        'This domain is not authorized for Google Sign-In in Firebase Authentication settings.'
+      );
+    }
+
+    const message =
+      error instanceof Error ? error.message : 'Google sign-in failed. Please try again.';
+    throw new Error(message);
   } finally {
     isSigningIn = false;
   }

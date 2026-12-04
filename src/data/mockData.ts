@@ -9,6 +9,7 @@ import {
   TutorProfile,
   TutorStudentPair,
 } from '../types/tutoring';
+import { getLatestSessionInfo } from '../utils/dateUtils';
 
 // Sample dataset accurately extracted from user's tutor sheets and session tracker
 export const MOCK_STUDENT_TUTOR_HOURS: StudentTutorHours[] = [
@@ -395,6 +396,7 @@ export function normalizeStudentName(name: string): string {
  */
 export function aggregateStudents(tutorHoursList: StudentTutorHours[]): AggregatedStudent[] {
   const studentMap = new Map<string, AggregatedStudent>();
+  const now = new Date();
 
   for (const item of tutorHoursList) {
     const rawName = item.studentTabName.trim();
@@ -427,28 +429,71 @@ export function aggregateStudents(tutorHoursList: StudentTutorHours[]): Aggregat
     }
 
     const student = studentMap.get(existingKey)!;
+    const itemIsRed = !!item.isRedLined || /testing\s*student/i.test(rawName);
     student.totalRenewalHours += Number(item.renewalHours || 0);
     student.totalCompletedHours += Number(item.completedHours || 0);
     student.totalRemainingHours += Number(item.remainingHours || 0);
-    if (item.isRedLined || /testing\s*student/i.test(rawName)) {
+    if (itemIsRed) {
       student.isRedLined = true;
     }
-    student.tutors.push(item);
+    student.tutors.push({ ...item, isRedLined: itemIsRed });
     if (!student.tutorNames.includes(item.tutorName)) {
       student.tutorNames.push(item.tutorName);
     }
+
+    // Compare latest session across non-red-lined tabs (or fallback if all are red-lined)
+    if (!itemIsRed) {
+      const latestInfo = getLatestSessionInfo(item.sessions, now);
+      if (latestInfo.lastSessionTimestamp !== undefined) {
+        if (
+          student.lastSessionTimestamp === undefined ||
+          latestInfo.lastSessionTimestamp >= student.lastSessionTimestamp
+        ) {
+          student.lastSessionTimestamp = latestInfo.lastSessionTimestamp;
+          student.lastSessionDate = latestInfo.lastSessionDate;
+          student.daysSinceLastSession = latestInfo.daysSinceLastSession;
+          student.lastSessionFeedback = latestInfo.lastFeedback;
+        }
+      } else if (!student.lastSessionDate && latestInfo.lastSessionDate) {
+        student.lastSessionDate = latestInfo.lastSessionDate;
+        student.lastSessionFeedback = latestInfo.lastFeedback;
+      }
+    }
   }
 
-  // Set status: if red line is present, mark as inactive!
+  // Set status & >10 days inactivity flag (red-lined students are ALWAYS inactive and NEVER counted in 10+ days gap)
   for (const student of studentMap.values()) {
-    if (student.isRedLined || /testing\s*student/i.test(student.studentName)) {
+    student.totalRenewalHours = Math.round(student.totalRenewalHours * 100) / 100;
+    student.totalCompletedHours = Math.round(student.totalCompletedHours * 100) / 100;
+    student.totalRemainingHours = Math.round(student.totalRemainingHours * 100) / 100;
+
+    const allTabsRedLined =
+      student.tutors.length > 0 && student.tutors.every((t) => !!t.isRedLined);
+
+    if (
+      student.isRedLined ||
+      allTabsRedLined ||
+      /testing\s*student/i.test(student.studentName)
+    ) {
+      student.isRedLined = true;
       student.status = 'inactive';
-    } else if (student.totalRemainingHours <= 0) {
-      student.status = 'completed';
-    } else if (student.totalRemainingHours <= 1) {
-      student.status = 'renewal_needed';
+      student.isOverTenDaysInactive = false;
+      if (!student.lastSessionDate && student.tutors[0]?.sessions.length) {
+        const fallbackInfo = getLatestSessionInfo(student.tutors[0].sessions, now);
+        student.lastSessionDate = fallbackInfo.lastSessionDate;
+        student.daysSinceLastSession = fallbackInfo.daysSinceLastSession;
+        student.lastSessionFeedback = fallbackInfo.lastFeedback;
+      }
     } else {
-      student.status = 'active';
+      if (student.totalRemainingHours <= 0) {
+        student.status = 'completed';
+      } else if (student.totalRemainingHours <= 1) {
+        student.status = 'renewal_needed';
+      } else {
+        student.status = 'active';
+      }
+      student.isOverTenDaysInactive =
+        student.daysSinceLastSession !== undefined && student.daysSinceLastSession > 10;
     }
   }
 
@@ -462,13 +507,18 @@ export function aggregateStudents(tutorHoursList: StudentTutorHours[]): Aggregat
  */
 export function buildTutorProfiles(tutorHoursList: StudentTutorHours[]): TutorProfile[] {
   const map = new Map<string, TutorProfile>();
+  const now = new Date();
 
   for (const item of tutorHoursList) {
     const tName = item.tutorName.trim();
     if (!map.has(tName)) {
       map.set(tName, {
         tutorName: tName,
+        sheetId: item.sheetId,
         totalStudents: 0,
+        activeStudentsCount: 0,
+        inactiveStudentsCount: 0,
+        totalSessions: 0,
         totalHoursRenewal: 0,
         totalHoursCompleted: 0,
         totalHoursRemaining: 0,
@@ -477,11 +527,30 @@ export function buildTutorProfiles(tutorHoursList: StudentTutorHours[]): TutorPr
     }
 
     const isRedLined = !!item.isRedLined || /testing\s*student/i.test(item.studentTabName);
+    const latestInfo = getLatestSessionInfo(item.sessions, now);
+    const isOverTenDaysInactive =
+      !isRedLined &&
+      latestInfo.daysSinceLastSession !== undefined &&
+      latestInfo.daysSinceLastSession > 10;
+
     const profile = map.get(tName)!;
+    if (!profile.sheetId && item.sheetId) {
+      profile.sheetId = item.sheetId;
+    }
     profile.totalStudents += 1;
-    profile.totalHoursRenewal += item.renewalHours;
-    profile.totalHoursCompleted += item.completedHours;
-    profile.totalHoursRemaining += item.remainingHours;
+    if (isRedLined) {
+      profile.inactiveStudentsCount += 1;
+    } else {
+      profile.activeStudentsCount += 1;
+    }
+    profile.totalSessions += item.sessions.length;
+    profile.totalHoursRenewal =
+      Math.round((profile.totalHoursRenewal + item.renewalHours) * 100) / 100;
+    profile.totalHoursCompleted =
+      Math.round((profile.totalHoursCompleted + item.completedHours) * 100) / 100;
+    profile.totalHoursRemaining =
+      Math.round((profile.totalHoursRemaining + item.remainingHours) * 100) / 100;
+
     profile.students.push({
       studentName: item.studentTabName,
       renewalHours: item.renewalHours,
@@ -497,7 +566,9 @@ export function buildTutorProfiles(tutorHoursList: StudentTutorHours[]): TutorPr
         ? 'renewal_needed'
         : 'active',
       sessionCount: item.sessions.length,
-      lastSessionDate: item.sessions[item.sessions.length - 1]?.date,
+      lastSessionDate: latestInfo.lastSessionDate,
+      daysSinceLastSession: latestInfo.daysSinceLastSession,
+      isOverTenDaysInactive,
     });
   }
 
@@ -515,24 +586,37 @@ export function buildTutorProfiles(tutorHoursList: StudentTutorHours[]): TutorPr
  * Creates flat list of Tutor-Student pair relationships
  */
 export function buildTutorStudentPairs(tutorHoursList: StudentTutorHours[]): TutorStudentPair[] {
-  return tutorHoursList.map((item) => {
-    const isRedLined = !!item.isRedLined || /testing\s*student/i.test(item.studentTabName);
-    return {
-      tutorName: item.tutorName,
-      studentName: item.studentTabName,
-      renewalHours: item.renewalHours,
-      completedHours: item.completedHours,
-      remainingHours: item.remainingHours,
-      dateOfRenewal: item.dateOfRenewal,
-      isRedLined,
-      sessionCount: item.sessions.length,
-      status: (isRedLined
-        ? 'inactive'
-        : item.remainingHours <= 0
-        ? 'completed'
-        : item.remainingHours <= 1
-        ? 'renewal_needed'
-        : 'active') as 'completed' | 'renewal_needed' | 'active' | 'inactive',
-    };
-  }).sort((a, b) => a.studentName.localeCompare(b.studentName));
+  const now = new Date();
+  return tutorHoursList
+    .map((item) => {
+      const isRedLined = !!item.isRedLined || /testing\s*student/i.test(item.studentTabName);
+      const latestInfo = getLatestSessionInfo(item.sessions, now);
+      const isOverTenDaysInactive =
+        !isRedLined &&
+        latestInfo.daysSinceLastSession !== undefined &&
+        latestInfo.daysSinceLastSession > 10;
+
+      return {
+        tutorName: item.tutorName,
+        studentName: item.studentTabName,
+        renewalHours: item.renewalHours,
+        completedHours: item.completedHours,
+        remainingHours: item.remainingHours,
+        dateOfRenewal: item.dateOfRenewal,
+        isRedLined,
+        sessionCount: item.sessions.length,
+        lastSessionDate: latestInfo.lastSessionDate,
+        daysSinceLastSession: latestInfo.daysSinceLastSession,
+        lastSessionFeedback: latestInfo.lastFeedback,
+        isOverTenDaysInactive,
+        status: (isRedLined
+          ? 'inactive'
+          : item.remainingHours <= 0
+          ? 'completed'
+          : item.remainingHours <= 1
+          ? 'renewal_needed'
+          : 'active') as 'completed' | 'renewal_needed' | 'active' | 'inactive',
+      };
+    })
+    .sort((a, b) => a.studentName.localeCompare(b.studentName));
 }
