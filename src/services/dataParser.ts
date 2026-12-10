@@ -63,6 +63,9 @@ export function parseTutorSpreadsheet(
   const result: StudentTutorHours[] = [];
 
   for (const tab of tabs) {
+    if (tab.sheetType && tab.sheetType !== 'GRID') {
+      continue;
+    }
     const tabTitle = tab.title.trim();
     // Skip general template or instruction tabs (keep Sheet1 if it is the only tab)
     if (
@@ -106,10 +109,16 @@ export function parseTutorSpreadsheet(
 
     // Scan cells for the Summary block (Columns I-L or wherever "Total hours completed" is written)
     let foundSummaryBlock = false;
+    let headerRowIndex = 0;
 
     for (let r = 0; r < Math.min(rows.length, 30); r++) {
       const row = rows[r];
       if (!row) continue;
+
+      const col0 = String(row[0] || '').trim();
+      if (/^date\b/i.test(col0)) {
+        headerRowIndex = r;
+      }
 
       for (let c = 0; c < row.length; c++) {
         const cell = String(row[c] || '').trim();
@@ -168,16 +177,18 @@ export function parseTutorSpreadsheet(
       }
     }
 
-    // Parse individual session rows (Row 0 is header: Date, Duration, Feedback, etc.)
+    // Parse individual session rows (after the header row)
     let computedDurationSum = 0;
-    for (let r = 1; r < rows.length; r++) {
+    for (let r = headerRowIndex + 1; r < rows.length; r++) {
       const row = rows[r];
       if (!row || row.length === 0) continue;
 
       const dateVal = String(row[0] || '').trim();
+      if (!dateVal || /^date\b/i.test(dateVal)) continue;
+
       const durVal = parseNumeric(row[1]);
 
-      if (dateVal && (durVal > 0 || row[2])) {
+      if (durVal > 0 || row[2]) {
         if (durVal > 0) computedDurationSum += durVal;
         sessions.push({
           id: `${tabTitle}-${r}`,
@@ -189,6 +200,11 @@ export function parseTutorSpreadsheet(
           testScore: row[6] ? String(row[6]).trim() : undefined,
         });
       }
+    }
+
+    // Skip tabs that have neither a summary block nor any session entries
+    if (!foundSummaryBlock && sessions.length === 0) {
+      continue;
     }
 
     // If summary block didn't provide completedHours or if computed sessions sum is valid, reconcile

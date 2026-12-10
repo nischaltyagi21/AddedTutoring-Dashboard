@@ -25,10 +25,17 @@ export interface GoogleSheetTabInfo {
   sheetId: number;
   title: string;
   index: number;
+  sheetType?: string;
   rowCount?: number;
   columnCount?: number;
   tabColor?: SheetRgbColor;
   tabColorStyle?: { rgbColor?: SheetRgbColor };
+}
+
+export interface FolderScanResult {
+  spreadsheets: GoogleDriveFile[];
+  excelFilesCount: number;
+  subfoldersScanned: number;
 }
 
 export interface GoogleSpreadsheetMetadata {
@@ -153,13 +160,13 @@ export async function searchDriveFolders(
 ): Promise<GoogleDriveFile[]> {
   let query = "mimeType = 'application/vnd.google-apps.folder' and trashed = false";
   if (searchName && searchName.trim().length > 0) {
-    const escaped = searchName.replace(/'/g, "\\'");
+    const escaped = searchName.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
     query += ` and name contains '${escaped}'`;
   }
 
   const url = `${DRIVE_API_BASE}/files?q=${encodeURIComponent(
     query
-  )}&fields=files(id,name,mimeType,modifiedTime)&pageSize=50&orderBy=modifiedTime%20desc&supportsAllDrives=true&includeItemsFromAllDrives=true`;
+  )}&fields=files(id,name,mimeType,modifiedTime)&pageSize=50&orderBy=modifiedTime%20desc&supportsAllDrives=true&includeItemsFromAllDrives=true&corpora=allDrives`;
 
   const res = await fetch(url, {
     headers: { Authorization: `Bearer ${accessToken}` },
@@ -177,12 +184,17 @@ export async function searchDriveFolders(
  * Lists recent Google Spreadsheets accessible to the user
  */
 export async function listRecentSpreadsheets(
-  accessToken: string
+  accessToken: string,
+  searchName?: string
 ): Promise<GoogleDriveFile[]> {
-  const query = "mimeType = 'application/vnd.google-apps.spreadsheet' and trashed = false";
+  let query = "mimeType = 'application/vnd.google-apps.spreadsheet' and trashed = false";
+  if (searchName && searchName.trim().length > 0) {
+    const escaped = searchName.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+    query += ` and name contains '${escaped}'`;
+  }
   const url = `${DRIVE_API_BASE}/files?q=${encodeURIComponent(
     query
-  )}&fields=files(id,name,mimeType,modifiedTime,webViewLink)&pageSize=40&orderBy=modifiedTime%20desc&supportsAllDrives=true&includeItemsFromAllDrives=true`;
+  )}&fields=files(id,name,mimeType,modifiedTime,webViewLink)&pageSize=40&orderBy=modifiedTime%20desc&supportsAllDrives=true&includeItemsFromAllDrives=true&corpora=allDrives`;
 
   const res = await fetch(url, {
     headers: { Authorization: `Bearer ${accessToken}` },
@@ -201,15 +213,21 @@ export async function listRecentSpreadsheets(
  */
 export async function getDriveItemMetadata(
   accessToken: string,
-  itemId: string
+  itemId: string,
+  resourceKey?: string
 ): Promise<GoogleDriveFile> {
   const url = `${DRIVE_API_BASE}/files/${encodeURIComponent(
     itemId
   )}?fields=id,name,mimeType,modifiedTime,webViewLink,shortcutDetails(targetId,targetMimeType)&supportsAllDrives=true`;
 
-  const res = await fetch(url, {
-    headers: { Authorization: `Bearer ${accessToken}` },
-  });
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${accessToken}`,
+  };
+  if (resourceKey) {
+    headers['X-Goog-Drive-Resource-Keys'] = `${itemId}/${resourceKey}`;
+  }
+
+  const res = await fetch(url, { headers });
 
   if (!res.ok) {
     throw await parseGoogleApiError(res, `Failed to access Drive item ${itemId}`);
@@ -220,34 +238,118 @@ export async function getDriveItemMetadata(
     file.mimeType === 'application/vnd.google-apps.shortcut' &&
     file.shortcutDetails?.targetId
   ) {
-    return getDriveItemMetadata(accessToken, file.shortcutDetails.targetId);
+    return getDriveItemMetadata(accessToken, file.shortcutDetails.targetId, resourceKey);
   }
 
   return file;
 }
 
+const EXCEL_MIME_TYPES = new Set([
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'application/vnd.ms-excel',
+  'text/csv',
+]);
+
+async function listFolderChildren(
+  accessToken: string,
+  folderId: string,
+  resourceKey?: string
+): Promise<GoogleDriveFile[]> {
+  const allItems: GoogleDriveFile[] = [];
+  let pageToken: string | undefined;
+
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${accessToken}`,
+  };
+  if (resourceKey) {
+    headers['X-Goog-Drive-Resource-Keys'] = `${folderId}/${resourceKey}`;
+  }
+
+  do {
+    const query = `'${folderId}' in parents and trashed = false`;
+    let url = `${DRIVE_API_BASE}/files?q=${encodeURIComponent(
+      query
+    )}&fields=nextPageToken,files(id,name,mimeType,modifiedTime,webViewLink,shortcutDetails(targetId,targetMimeType))&pageSize=100&orderBy=name&supportsAllDrives=true&includeItemsFromAllDrives=true&corpora=allDrives`;
+    if (pageToken) {
+      url += `&pageToken=${encodeURIComponent(pageToken)}`;
+    }
+
+    const res = await fetch(url, { headers });
+    if (!res.ok) {
+      throw await parseGoogleApiError(res, 'Failed to list files inside Drive folder');
+    }
+
+    const data = await res.json();
+    if (Array.isArray(data.files)) {
+      allItems.push(...data.files);
+    }
+    pageToken = data.nextPageToken;
+  } while (pageToken && allItems.length < 500);
+
+  return allItems;
+}
+
 /**
- * Lists all Google Sheets located inside a specific Drive folder
+ * Lists all Google Sheets located inside a Drive folder (including shortcuts and up to 2 levels of subfolders)
  */
 export async function listSpreadsheetsInFolder(
   accessToken: string,
-  folderId: string
-): Promise<GoogleDriveFile[]> {
-  const query = `'${folderId}' in parents and mimeType = 'application/vnd.google-apps.spreadsheet' and trashed = false`;
-  const url = `${DRIVE_API_BASE}/files?q=${encodeURIComponent(
-    query
-  )}&fields=files(id,name,mimeType,modifiedTime,webViewLink)&pageSize=100&orderBy=name&supportsAllDrives=true&includeItemsFromAllDrives=true`;
+  folderId: string,
+  resourceKey?: string
+): Promise<FolderScanResult> {
+  const spreadsheets: GoogleDriveFile[] = [];
+  const seenSheetIds = new Set<string>();
+  const visitedFolders = new Set<string>();
+  let excelFilesCount = 0;
+  let subfoldersScanned = 0;
 
-  const res = await fetch(url, {
-    headers: { Authorization: `Bearer ${accessToken}` },
-  });
+  const queue: { id: string; depth: number }[] = [{ id: folderId, depth: 0 }];
 
-  if (!res.ok) {
-    throw await parseGoogleApiError(res, `Failed to list spreadsheets in folder`);
+  while (queue.length > 0 && subfoldersScanned < 15) {
+    const current = queue.shift()!;
+    if (visitedFolders.has(current.id)) continue;
+    visitedFolders.add(current.id);
+    if (current.depth > 0) subfoldersScanned++;
+
+    const children = await listFolderChildren(accessToken, current.id, resourceKey);
+
+    for (const item of children) {
+      if (item.mimeType === 'application/vnd.google-apps.spreadsheet') {
+        if (!seenSheetIds.has(item.id)) {
+          seenSheetIds.add(item.id);
+          spreadsheets.push(item);
+        }
+      } else if (item.mimeType === 'application/vnd.google-apps.shortcut') {
+        const targetId = item.shortcutDetails?.targetId;
+        const targetMime = item.shortcutDetails?.targetMimeType;
+        if (targetId && targetMime === 'application/vnd.google-apps.spreadsheet') {
+          if (!seenSheetIds.has(targetId)) {
+            seenSheetIds.add(targetId);
+            spreadsheets.push({
+              ...item,
+              id: targetId,
+              mimeType: targetMime,
+            });
+          }
+        } else if (
+          targetId &&
+          targetMime === 'application/vnd.google-apps.folder' &&
+          current.depth < 2
+        ) {
+          queue.push({ id: targetId, depth: current.depth + 1 });
+        }
+      } else if (
+        item.mimeType === 'application/vnd.google-apps.folder' &&
+        current.depth < 2
+      ) {
+        queue.push({ id: item.id, depth: current.depth + 1 });
+      } else if (EXCEL_MIME_TYPES.has(item.mimeType)) {
+        excelFilesCount++;
+      }
+    }
   }
 
-  const data = await res.json();
-  return data.files || [];
+  return { spreadsheets, excelFilesCount, subfoldersScanned };
 }
 
 /**
@@ -259,7 +361,7 @@ export async function getSpreadsheetMetadata(
 ): Promise<GoogleSpreadsheetMetadata> {
   const url = `${SHEETS_API_BASE}/${encodeURIComponent(
     spreadsheetId
-  )}?fields=properties.title,sheets.properties(sheetId,title,index,gridProperties,tabColor,tabColorStyle)`;
+  )}?fields=properties.title,sheets.properties(sheetId,title,index,sheetType,gridProperties,tabColor,tabColorStyle)`;
   const res = await fetchSheetsApi(url, accessToken);
 
   if (!res.ok) {
@@ -274,6 +376,7 @@ export async function getSpreadsheetMetadata(
       sheetId: s.properties?.sheetId,
       title: s.properties?.title,
       index: s.properties?.index,
+      sheetType: s.properties?.sheetType,
       rowCount: s.properties?.gridProperties?.rowCount,
       columnCount: s.properties?.gridProperties?.columnCount,
       tabColor: s.properties?.tabColor,
@@ -294,8 +397,43 @@ export function isRedSheetColor(color?: SheetRgbColor | null): boolean {
 }
 
 /**
+ * Splits encoded `ranges=...` params so GET URLs stay safely under HTTP URL length limits (~1,800 chars)
+ */
+function chunkRangeItems<T>(
+  items: T[],
+  toRangeString: (item: T) => string,
+  baseLength: number,
+  maxItemsPerChunk: number,
+  maxTotalUrlLength = 1850
+): T[][] {
+  const chunks: T[][] = [];
+  let currentChunk: T[] = [];
+  let currentLen = baseLength;
+
+  for (const item of items) {
+    const paramLen = `ranges=${encodeURIComponent(toRangeString(item))}&`.length;
+    if (
+      currentChunk.length > 0 &&
+      (currentChunk.length >= maxItemsPerChunk || currentLen + paramLen > maxTotalUrlLength)
+    ) {
+      chunks.push(currentChunk);
+      currentChunk = [];
+      currentLen = baseLength;
+    }
+    currentChunk.push(item);
+    currentLen += paramLen;
+  }
+
+  if (currentChunk.length > 0) {
+    chunks.push(currentChunk);
+  }
+
+  return chunks;
+}
+
+/**
  * Inspects sheet tab grid formatting (red fill rows, red border lines, red text rows, strikethrough)
- * Optimized to skip non-student / already-flagged tabs, batch 30 tabs per request, and degrade gracefully on 429.
+ * Optimized to skip non-student / already-flagged tabs, stay within safe URL lengths, and degrade gracefully on 429.
  */
 export async function batchInspectRedLineFormatting(
   accessToken: string,
@@ -308,6 +446,9 @@ export async function batchInspectRedLineFormatting(
 
   const tabsNeedingGridCheck: { tab: GoogleSheetTabInfo; maxRow: number }[] = [];
   for (const tab of tabs) {
+    if (tab.sheetType && tab.sheetType !== 'GRID') {
+      continue;
+    }
     const cleanTitle = tab.title.trim();
 
     // Skip template/instruction tabs that parser ignores
@@ -348,21 +489,27 @@ export async function batchInspectRedLineFormatting(
     }
   }
 
-  const chunkSize = 40;
   const fields =
     'sheets(properties.title,data.rowData.values(effectiveFormat(backgroundColor,backgroundColorStyle,textFormat(strikethrough,foregroundColor,foregroundColorStyle),borders(top(style,color,colorStyle),bottom(style,color,colorStyle)))))';
+  const baseUrl = `${SHEETS_API_BASE}/${encodeURIComponent(
+    spreadsheetId
+  )}?includeGridData=true&fields=${encodeURIComponent(fields)}&`;
 
-  for (let i = 0; i < tabsNeedingGridCheck.length; i += chunkSize) {
-    const slice = tabsNeedingGridCheck.slice(i, i + chunkSize);
+  const chunks = chunkRangeItems(
+    tabsNeedingGridCheck,
+    ({ tab, maxRow }) => `'${tab.title.replace(/'/g, "''")}'!A1:G${maxRow}`,
+    baseUrl.length,
+    20
+  );
+
+  for (const slice of chunks) {
     const params = slice
       .map(
         ({ tab, maxRow }) =>
           `ranges=${encodeURIComponent(`'${tab.title.replace(/'/g, "''")}'!A1:G${maxRow}`)}`
       )
       .join('&');
-    const url = `${SHEETS_API_BASE}/${encodeURIComponent(
-      spreadsheetId
-    )}?includeGridData=true&${params}&fields=${encodeURIComponent(fields)}`;
+    const url = `${baseUrl}${params}`;
 
     try {
       // Do not burn retries on optional formatting inspection if rate-limited
@@ -461,7 +608,7 @@ export async function batchInspectRedLineFormatting(
 }
 
 /**
- * Batch fetches multiple ranges from a spreadsheet
+ * Batch fetches multiple ranges from a spreadsheet while keeping URL lengths safe
  */
 export async function batchGetSheetValues(
   accessToken: string,
@@ -470,15 +617,15 @@ export async function batchGetSheetValues(
 ): Promise<SheetValueRange[]> {
   if (ranges.length === 0) return [];
 
-  const chunkSize = 100;
+  const baseUrl = `${SHEETS_API_BASE}/${encodeURIComponent(
+    spreadsheetId
+  )}/values:batchGet?`;
+  const chunks = chunkRangeItems(ranges, (r) => r, baseUrl.length, 25);
   const allResults: SheetValueRange[] = [];
 
-  for (let i = 0; i < ranges.length; i += chunkSize) {
-    const slice = ranges.slice(i, i + chunkSize);
+  for (const slice of chunks) {
     const params = slice.map((r) => `ranges=${encodeURIComponent(r)}`).join('&');
-    const url = `${SHEETS_API_BASE}/${encodeURIComponent(
-      spreadsheetId
-    )}/values:batchGet?${params}`;
+    const url = `${baseUrl}${params}`;
 
     const res = await fetchSheetsApi(url, accessToken, { maxRetries: 3 });
 
@@ -500,7 +647,7 @@ export async function batchGetSheetValues(
  */
 export function extractDriveFolderId(input: string): string {
   if (!input) return '';
-  const trimmed = input.trim();
+  const trimmed = input.trim().replace(/^["'<]+|[>"']+$/g, '');
 
   // Match https://drive.google.com/drive/folders/1aBcDeFg... or /u/0/folders/1aBc...
   const folderUrlMatch = trimmed.match(/folders\/([a-zA-Z0-9_-]+)/);
@@ -508,17 +655,31 @@ export function extractDriveFolderId(input: string): string {
     return folderUrlMatch[1];
   }
 
-  // Match https://docs.google.com/spreadsheets/d/1aBcDeFg.../edit
+  // Match https://docs.google.com/spreadsheets/d/1aBcDeFg.../edit or /file/d/...
   const docUrlMatch = trimmed.match(/\/d\/([a-zA-Z0-9_-]+)/);
   if (docUrlMatch && docUrlMatch[1]) {
     return docUrlMatch[1];
   }
 
-  // Match https://drive.google.com/open?id=1aBcDeFg...
+  // Match https://drive.google.com/open?id=1aBcDeFg... or folderview?id=...
   const queryIdMatch = trimmed.match(/[?&]id=([a-zA-Z0-9_-]+)/);
   if (queryIdMatch && queryIdMatch[1]) {
     return queryIdMatch[1];
   }
 
+  // If user pasted a Drive URL without an item ID (e.g. drive.google.com/drive/my-drive), return empty
+  if (/^https?:\/\//i.test(trimmed)) {
+    return '';
+  }
+
   return trimmed;
+}
+
+/**
+ * Extracts optional Google Drive ?resourcekey=... from a pasted URL
+ */
+export function extractDriveResourceKey(input: string): string | undefined {
+  if (!input) return undefined;
+  const match = input.match(/[?&]resourcekey=([a-zA-Z0-9_-]+)/i);
+  return match?.[1] || undefined;
 }

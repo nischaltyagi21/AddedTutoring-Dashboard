@@ -32,7 +32,7 @@ import {
   initAuth,
   googleSignIn,
   logout,
-  getAccessToken,
+  getAccessTokenSync,
   setAccessTokenInMemory,
 } from '../services/auth';
 import {
@@ -400,13 +400,25 @@ export const TutoringProvider: React.FC<{ children: ReactNode }> = ({ children }
 
         try {
           const parsedTutorHours: StudentTutorHours[] = [];
-          const targetItem = await getDriveItemMetadata(token, config.studentHoursFolderId);
+          const fileErrors: unknown[] = [];
+          const targetItem = await getDriveItemMetadata(
+            token,
+            config.studentHoursFolderId,
+            config.studentHoursResourceKey
+          );
 
           let filesToSync: GoogleDriveFile[] = [];
+          let excelFilesCount = 0;
           if (targetItem.mimeType === 'application/vnd.google-apps.spreadsheet') {
             filesToSync = [targetItem];
           } else if (targetItem.mimeType === 'application/vnd.google-apps.folder') {
-            filesToSync = await listSpreadsheetsInFolder(token, targetItem.id);
+            const scanResult = await listSpreadsheetsInFolder(
+              token,
+              targetItem.id,
+              config.studentHoursResourceKey
+            );
+            filesToSync = scanResult.spreadsheets;
+            excelFilesCount = scanResult.excelFilesCount;
           } else {
             throw new Error(
               `"${targetItem.name}" is not a Google Drive folder or Google Spreadsheet.`
@@ -418,73 +430,95 @@ export const TutoringProvider: React.FC<{ children: ReactNode }> = ({ children }
           }
 
           if (filesToSync.length === 0) {
+            if (excelFilesCount > 0) {
+              throw new Error(
+                `Found ${excelFilesCount} Excel/CSV file(s) inside "${targetItem.name}" and no native Google Sheets. Open each file in Google Sheets and choose File -> Save as Google Sheets.`
+              );
+            }
             throw new Error(
-              `No Google Spreadsheets found inside "${targetItem.name}". Add your tutor Google Sheets to this folder or select a spreadsheet directly.`
+              `No Google Spreadsheets found inside "${targetItem.name}". Add your tutor Google Sheets (or shortcuts) to this folder, or select a spreadsheet directly.`
             );
           }
 
           for (const file of filesToSync) {
-            const cached = spreadsheetCacheRef.current.get(file.id);
-            if (
-              cached &&
-              file.modifiedTime &&
-              cached.modifiedTime === file.modifiedTime
-            ) {
-              parsedTutorHours.push(...cached.parsed);
-              continue;
-            }
-
-            const metadata = await getSpreadsheetMetadata(token, file.id);
-            const studentTabs = metadata.sheets.filter((s) => {
-              const title = s.title.trim();
-              if (/^(template|master|summary|instructions|overview)$/i.test(title)) {
-                return false;
+            try {
+              const cached = spreadsheetCacheRef.current.get(file.id);
+              if (
+                cached &&
+                file.modifiedTime &&
+                cached.modifiedTime === file.modifiedTime
+              ) {
+                parsedTutorHours.push(...cached.parsed);
+                continue;
               }
-              if (metadata.sheets.length > 1 && /^sheet1$/i.test(title)) {
-                return false;
-              }
-              return true;
-            });
 
-            const ranges = studentTabs.map(
-              (s) => `'${s.title.replace(/'/g, "''")}'!A1:L150`
-            );
-            const valueRanges = await batchGetSheetValues(token, file.id, ranges);
-
-            const tabDataMap = new Map<string, (string | number | boolean | null)[][]>();
-            for (let i = 0; i < studentTabs.length; i++) {
-              const tabTitle = studentTabs[i].title;
-              const rangeData = valueRanges[i]?.values || [];
-              tabDataMap.set(tabTitle, rangeData);
-            }
-
-            const redFormattedTabMap = await batchInspectRedLineFormatting(
-              token,
-              file.id,
-              studentTabs,
-              tabDataMap
-            );
-
-            const parsedFromSheet = parseTutorSpreadsheet(
-              file.id,
-              file.name || metadata.title,
-              studentTabs,
-              tabDataMap,
-              redFormattedTabMap
-            );
-
-            if (file.modifiedTime) {
-              spreadsheetCacheRef.current.set(file.id, {
-                modifiedTime: file.modifiedTime,
-                parsed: parsedFromSheet,
+              const metadata = await getSpreadsheetMetadata(token, file.id);
+              const studentTabs = metadata.sheets.filter((s) => {
+                if (s.sheetType && s.sheetType !== 'GRID') {
+                  return false;
+                }
+                const title = s.title.trim();
+                if (/^(template|master|summary|instructions|overview)$/i.test(title)) {
+                  return false;
+                }
+                if (metadata.sheets.length > 1 && /^sheet1$/i.test(title)) {
+                  return false;
+                }
+                return true;
               });
+
+              const ranges = studentTabs.map(
+                (s) => `'${s.title.replace(/'/g, "''")}'!A1:L250`
+              );
+              const valueRanges = await batchGetSheetValues(token, file.id, ranges);
+
+              const tabDataMap = new Map<string, (string | number | boolean | null)[][]>();
+              for (let i = 0; i < studentTabs.length; i++) {
+                const tabTitle = studentTabs[i].title;
+                const rangeData = valueRanges[i]?.values || [];
+                tabDataMap.set(tabTitle, rangeData);
+              }
+
+              const redFormattedTabMap = await batchInspectRedLineFormatting(
+                token,
+                file.id,
+                studentTabs,
+                tabDataMap
+              );
+
+              const parsedFromSheet = parseTutorSpreadsheet(
+                file.id,
+                file.name || metadata.title,
+                studentTabs,
+                tabDataMap,
+                redFormattedTabMap
+              );
+
+              if (file.modifiedTime) {
+                spreadsheetCacheRef.current.set(file.id, {
+                  modifiedTime: file.modifiedTime,
+                  parsed: parsedFromSheet,
+                });
+              }
+              parsedTutorHours.push(...parsedFromSheet);
+            } catch (fileErr) {
+              fileErrors.push(fileErr);
+              // Stop immediately on auth or quota exhaustion
+              if (
+                fileErr instanceof GoogleApiError &&
+                (fileErr.status === 401 || fileErr.status === 429)
+              ) {
+                throw fileErr;
+              }
             }
-            parsedTutorHours.push(...parsedFromSheet);
           }
 
           if (parsedTutorHours.length === 0) {
+            if (fileErrors.length > 0) {
+              throw fileErrors[0];
+            }
             throw new Error(
-              'Connected to the spreadsheet, but no student session tabs with rows were found.'
+              `Connected to "${targetItem.name}" (${filesToSync.length} sheet(s)), but no student tabs with session rows or hours summary blocks were found.`
             );
           }
 
@@ -505,15 +539,16 @@ export const TutoringProvider: React.FC<{ children: ReactNode }> = ({ children }
             }
             if (err.status === 403) {
               setSyncStatus('error');
+              const detail = err.message ? ` (${err.message})` : '';
               setErrorMessage(
-                'Permission required to read Google Sheets. Please sign in again and allow Google Drive & Sheets permissions.'
+                `Permission or API access required to read Google Drive & Sheets${detail}. Please re-authorize permissions and verify your signed-in account has access.`
               );
               return false;
             }
             if (err.status === 404) {
               setSyncStatus('error');
               setErrorMessage(
-                'Folder or Google Sheet not found. Verify the link/ID and ensure your signed-in Google account has access.'
+                'Folder or Google Sheet not found. Verify the link/ID and ensure your signed-in Google account has Viewer or Editor access to it.'
               );
               return false;
             }
@@ -551,6 +586,9 @@ export const TutoringProvider: React.FC<{ children: ReactNode }> = ({ children }
       setIsAuthenticating(true);
       setErrorMessage(undefined);
       try {
+        if (forceConsent) {
+          spreadsheetCacheRef.current.clear();
+        }
         const result = await googleSignIn(forceConsent);
         if (result) {
           setUser(result.user);
@@ -585,15 +623,25 @@ export const TutoringProvider: React.FC<{ children: ReactNode }> = ({ children }
 
   const syncWithGoogleDrive = useCallback(
     async (configOverride?: Partial<DriveFolderConfig>): Promise<boolean> => {
-      const effectiveConfig: DriveFolderConfig = configOverride
-        ? { ...driveConfigRef.current, ...configOverride }
+      const folderChanged =
+        configOverride?.studentHoursFolderId &&
+        configOverride.studentHoursFolderId !== driveConfigRef.current.studentHoursFolderId;
+
+      const normalizedOverride =
+        configOverride && folderChanged && configOverride.studentHoursFolderName === undefined
+          ? { ...configOverride, studentHoursFolderName: '' }
+          : configOverride;
+
+      const effectiveConfig: DriveFolderConfig = normalizedOverride
+        ? { ...driveConfigRef.current, ...normalizedOverride }
         : driveConfigRef.current;
 
-      if (configOverride) {
-        updateDriveConfig(configOverride);
+      if (normalizedOverride) {
+        driveConfigRef.current = effectiveConfig;
+        updateDriveConfig(normalizedOverride);
       }
 
-      let token = accessTokenRef.current || (await getAccessToken());
+      let token = accessTokenRef.current || getAccessTokenSync();
       if (!token) {
         setIsAuthenticating(true);
         setErrorMessage(undefined);

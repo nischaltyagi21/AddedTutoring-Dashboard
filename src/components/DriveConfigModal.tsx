@@ -8,17 +8,19 @@ import {
   X,
   Folder,
   FolderSearch,
+  Search,
   Check,
   RefreshCw,
   AlertCircle,
   FileSpreadsheet,
 } from 'lucide-react';
 import { useTutoring } from '../context/TutoringContext';
-import { getAccessToken } from '../services/auth';
+import { getAccessTokenSync } from '../services/auth';
 import {
   searchDriveFolders,
   listRecentSpreadsheets,
   extractDriveFolderId,
+  extractDriveResourceKey,
   GoogleDriveFile,
 } from '../services/driveSheetsApi';
 
@@ -43,6 +45,7 @@ export const DriveConfigModal: React.FC<DriveConfigModalProps> = ({ isOpen, onCl
   const [studentHoursInput, setStudentHoursInput] = useState(driveConfig.studentHoursFolderId || '');
   const [intervalMinutes, setIntervalMinutes] = useState(driveConfig.autoSyncIntervalMinutes || 5);
   const [isBrowsing, setIsBrowsing] = useState(false);
+  const [driveSearchQuery, setDriveSearchQuery] = useState('');
   const [driveFolders, setDriveFolders] = useState<GoogleDriveFile[]>([]);
   const [driveSheets, setDriveSheets] = useState<GoogleDriveFile[]>([]);
   const [isSearchingDrive, setIsSearchingDrive] = useState(false);
@@ -61,22 +64,14 @@ export const DriveConfigModal: React.FC<DriveConfigModalProps> = ({ isOpen, onCl
 
   if (!isOpen) return null;
 
-  const handleBrowseDrive = async () => {
-    setBrowseError(null);
-    let token = accessToken || (await getAccessToken());
-    if (!token) {
-      const ok = await login();
-      if (!ok) return;
-      token = await getAccessToken();
-    }
-    if (!token) return;
-
+  const fetchDriveItems = async (token: string, queryText: string) => {
     setIsBrowsing(true);
     setIsSearchingDrive(true);
+    setBrowseError(null);
     try {
       const [folders, sheets] = await Promise.all([
-        searchDriveFolders(token, ''),
-        listRecentSpreadsheets(token),
+        searchDriveFolders(token, queryText),
+        listRecentSpreadsheets(token, queryText),
       ]);
       setDriveFolders(folders);
       setDriveSheets(sheets);
@@ -91,12 +86,25 @@ export const DriveConfigModal: React.FC<DriveConfigModalProps> = ({ isOpen, onCl
     }
   };
 
+  const handleBrowseDrive = async (queryText = driveSearchQuery) => {
+    setBrowseError(null);
+    let token = accessToken || getAccessTokenSync();
+    if (!token) {
+      const ok = await login(false);
+      if (!ok) return;
+      token = getAccessTokenSync();
+    }
+    if (!token) return;
+    await fetchDriveItems(token, queryText);
+  };
+
   const handleSelectDriveItem = (item: GoogleDriveFile) => {
     setStudentHoursInput(item.id);
     setLocalError(null);
     updateDriveConfig({
       studentHoursFolderId: item.id,
       studentHoursFolderName: item.name,
+      studentHoursResourceKey: undefined,
     });
     setIsBrowsing(false);
   };
@@ -106,8 +114,11 @@ export const DriveConfigModal: React.FC<DriveConfigModalProps> = ({ isOpen, onCl
     clearError();
 
     const cleanStudentId = extractDriveFolderId(studentHoursInput);
+    const resourceKey = extractDriveResourceKey(studentHoursInput);
     if (!cleanStudentId) {
-      setLocalError('Please paste a Google Drive folder link, a Google Sheet link, or pick one from Browse My Drive.');
+      setLocalError(
+        'Please paste a specific Google Drive folder link (e.g. drive.google.com/drive/folders/...), a Google Sheet link, or pick one from Browse My Drive.'
+      );
       return;
     }
 
@@ -115,6 +126,7 @@ export const DriveConfigModal: React.FC<DriveConfigModalProps> = ({ isOpen, onCl
     try {
       const ok = await syncWithGoogleDrive({
         studentHoursFolderId: cleanStudentId,
+        studentHoursResourceKey: resourceKey,
         autoSyncIntervalMinutes: Number(intervalMinutes),
       });
       if (ok) {
@@ -201,12 +213,15 @@ export const DriveConfigModal: React.FC<DriveConfigModalProps> = ({ isOpen, onCl
           {activeError && (
             <div className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs text-rose-800 dark:border-rose-900/60 dark:bg-rose-950/30 dark:text-rose-300">
               <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-              <div className="flex-1 space-y-1">
+              <div className="flex-1 space-y-1.5">
                 <p>{activeError}</p>
-                {activeError.toLowerCase().includes('permission') && (
+                {(activeError.toLowerCase().includes('permission') ||
+                  activeError.toLowerCase().includes('expired') ||
+                  activeError.toLowerCase().includes('sign in')) && (
                   <button
                     type="button"
                     onClick={() => login(true)}
+                    disabled={isAuthenticating}
                     className="font-semibold underline hover:text-rose-900 dark:hover:text-rose-200"
                   >
                     Re-authorize Google Drive &amp; Sheets permissions
@@ -225,7 +240,7 @@ export const DriveConfigModal: React.FC<DriveConfigModalProps> = ({ isOpen, onCl
               </label>
               <button
                 type="button"
-                onClick={handleBrowseDrive}
+                onClick={() => handleBrowseDrive(driveSearchQuery)}
                 disabled={isAuthenticating || isSearchingDrive}
                 className="text-xs font-semibold text-indigo-600 hover:underline disabled:opacity-50 dark:text-indigo-400"
               >
@@ -263,8 +278,45 @@ export const DriveConfigModal: React.FC<DriveConfigModalProps> = ({ isOpen, onCl
                 </button>
               </div>
 
+              {/* Search inside Drive */}
+              <div className="flex gap-2">
+                <div className="relative flex-1">
+                  <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                  <input
+                    type="text"
+                    value={driveSearchQuery}
+                    onChange={(e) => setDriveSearchQuery(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        handleBrowseDrive(driveSearchQuery);
+                      }
+                    }}
+                    placeholder="Search folder or sheet name..."
+                    className="min-h-[36px] w-full rounded-lg border border-slate-200 bg-white py-1.5 pl-8 pr-2.5 text-xs text-slate-900 focus:border-indigo-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={() => handleBrowseDrive(driveSearchQuery)}
+                  disabled={isSearchingDrive}
+                  className="min-h-[36px] rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+                >
+                  Search
+                </button>
+              </div>
+
               {browseError && (
-                <p className="text-xs text-rose-600 dark:text-rose-400">{browseError}</p>
+                <div className="space-y-1 text-xs text-rose-600 dark:text-rose-400">
+                  <p>{browseError}</p>
+                  <button
+                    type="button"
+                    onClick={() => login(true)}
+                    className="font-semibold underline"
+                  >
+                    Re-authorize Google Drive access
+                  </button>
+                </div>
               )}
 
               {isSearchingDrive ? (

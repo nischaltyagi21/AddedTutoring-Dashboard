@@ -87,6 +87,7 @@ export interface TutorStudentPair {
 export interface DriveFolderConfig {
   studentHoursFolderId: string;
   studentHoursFolderName?: string;
+  studentHoursResourceKey?: string;
   autoSyncIntervalMinutes: number; // 0 for off, 1, 5, 15
 }
 

@@ -95,8 +95,9 @@ export const googleSignIn = async (
     }
 
     if (authCode === 'auth/unauthorized-domain') {
+      const host = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
       throw new Error(
-        'This domain is not authorized for Google Sign-In in Firebase Authentication settings.'
+        `Domain "${host}" is not authorized for Google Sign-In in Firebase Authentication settings.`
       );
     }
 
@@ -106,6 +107,10 @@ export const googleSignIn = async (
   } finally {
     isSigningIn = false;
   }
+};
+
+export const getAccessTokenSync = (): string | null => {
+  return cachedAccessToken;
 };
 
 export const getAccessToken = async (): Promise<string | null> => {
